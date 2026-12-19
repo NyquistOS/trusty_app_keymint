@@ -16,7 +16,10 @@
 //! Trusty handler for IPC connections. It handles both secure and non-secure world ports.
 use crate::secure_storage_manager;
 use alloc::{rc::Rc, vec::Vec};
-use core::{cell::RefCell, fmt, mem};
+use core::{
+    cell::{Cell, RefCell},
+    fmt, mem,
+};
 use keymint_access_policy::{
     keymint_check_secure_target_access_policy_provisioning, KEYMINT_ACCESSIBLE_UUIDS,
 };
@@ -35,7 +38,7 @@ use kmr_common::{
 };
 use kmr_ta::{self, device::SigningAlgorithm, split_rsp, HardwareInfo, KeyMintTa, RpcInfo};
 use kmr_wire::keymint::{Algorithm, BootInfo};
-use log::{debug, error, info};
+use log::{debug, error, info, warn};
 use system_state::{ProvisioningAllowedFlagValues, SystemState, SystemStateFlag};
 use tipc::{
     service_dispatcher, ConnectResult, Deserialize, Handle, Manager, MessageResult, PortCfg,
@@ -110,15 +113,55 @@ fn log_error(msg: fmt::Arguments, location: Option<ErrorLocation>) {
     };
 }
 
+/// Root of trust from a device-specific provider, handed to the TA the first time a message
+/// arrives: the provider gets it from the bootloader, which has run by the time anyone outside
+/// Trusty can send one.
+struct BootInfoLoader {
+    km_ta: Rc<RefCell<KeyMintTa>>,
+    loaded: Cell<bool>,
+}
+
+impl BootInfoLoader {
+    fn new(km_ta: Rc<RefCell<KeyMintTa>>) -> Self {
+        BootInfoLoader { km_ta, loaded: Cell::new(false) }
+    }
+
+    /// Hand the TA the root of trust if it has not got it yet. Without one the TA fails the
+    /// operations that need it, so a failure here is only logged.
+    #[cfg(feature = "boot_info_provider")]
+    fn load(&self) {
+        if self.loaded.get() {
+            return;
+        }
+        match keymint_boot_info_provider::boot_info() {
+            Ok(Some(boot_info)) => {
+                if let Err(e) = self.km_ta.borrow_mut().set_boot_info(boot_info) {
+                    error!("failed to set boot info: {e:?}");
+                }
+                self.loaded.set(true);
+            }
+            Ok(None) => warn!("the bootloader has not provided the root of trust"),
+            Err(e) => error!("failed to get the root of trust: {e:?}"),
+        }
+    }
+
+    /// The root of trust comes from the bootloader's own messages.
+    #[cfg(not(feature = "boot_info_provider"))]
+    fn load(&self) {
+        let _ = (&self.km_ta, &self.loaded);
+    }
+}
+
 /// TIPC service implementation for communication with the HAL service in Android.
 struct KMService {
     km_ta: Rc<RefCell<KeyMintTa>>,
+    boot_info: Rc<BootInfoLoader>,
 }
 
 impl KMService {
     /// Create a service implementation.
-    fn new(km_ta: Rc<RefCell<KeyMintTa>>) -> Self {
-        KMService { km_ta }
+    fn new(km_ta: Rc<RefCell<KeyMintTa>>, boot_info: Rc<BootInfoLoader>) -> Self {
+        KMService { km_ta, boot_info }
     }
 
     /// Process an incoming request message, returning the response as a collection of fragments
@@ -150,6 +193,7 @@ impl Service for KMService {
         msg: Self::Message,
     ) -> tipc::Result<MessageResult> {
         debug!("Received a message.");
+        self.boot_info.load();
         let resp_vec = self.handle_message(&msg.0).map_err(|e| match e.kind() {
             ErrorKind::Hal(_, msg) => {
                 log_error(format_args!("{msg} in handling the message"), e.location());
@@ -214,15 +258,17 @@ struct KMLegacyService {
     km_ta: Rc<RefCell<KeyMintTa>>,
     boot_info: RefCell<Option<BootInfo>>,
     boot_patchlevel: RefCell<Option<u32>>,
+    boot_info_loader: Rc<BootInfoLoader>,
 }
 
 impl KMLegacyService {
     /// Create a service implementation.
-    fn new(km_ta: Rc<RefCell<KeyMintTa>>) -> Self {
+    fn new(km_ta: Rc<RefCell<KeyMintTa>>, boot_info_loader: Rc<BootInfoLoader>) -> Self {
         KMLegacyService {
             km_ta,
             boot_info: RefCell::new(None),
             boot_patchlevel: RefCell::new(None),
+            boot_info_loader,
         }
     }
 
@@ -271,6 +317,21 @@ impl KMLegacyService {
             return Err(km_err!(
                 Unimplemented,
                 "bootloader command {:?} not allowed after configure command",
+                cmd_code
+            ));
+        }
+
+        // With a root of trust provider, the normal world cannot set the root of trust.
+        if cfg!(feature = "boot_info_provider")
+            && matches!(
+                req_msg,
+                TrustyPerformOpReq::SetBootParams(_)
+                    | TrustyPerformOpReq::ConfigureBootPatchlevel(_)
+            )
+        {
+            return Err(km_err!(
+                Unimplemented,
+                "command {:?} not allowed: the root of trust comes from the boot firmware",
                 cmd_code
             ));
         }
@@ -405,6 +466,7 @@ impl Service for KMLegacyService {
         msg: Self::Message,
     ) -> tipc::Result<MessageResult> {
         debug!("Received legacy message.");
+        self.boot_info_loader.load();
         let req_msg = legacy::deserialize_trusty_req(&msg.0).map_err(|e| {
             error!("Received error when parsing legacy message: {e:?}");
             TipcError::InvalidData
@@ -439,12 +501,13 @@ impl Service for KMLegacyService {
 /// (e.g. Gatekeeper, ConfirmationUI), using legacy (C++) message formats.
 struct KMSecureService {
     km_ta: Rc<RefCell<KeyMintTa>>,
+    boot_info: Rc<BootInfoLoader>,
 }
 
 impl KMSecureService {
     /// Create a service implementation.
-    fn new(km_ta: Rc<RefCell<KeyMintTa>>) -> Self {
-        KMSecureService { km_ta }
+    fn new(km_ta: Rc<RefCell<KeyMintTa>>, boot_info: Rc<BootInfoLoader>) -> Self {
+        KMSecureService { km_ta, boot_info }
     }
     fn handle_message(
         &self,
@@ -500,6 +563,7 @@ impl Service for KMSecureService {
         msg: Self::Message,
     ) -> tipc::Result<MessageResult> {
         debug!("Received secure message.");
+        self.boot_info.load();
 
         let req_msg = legacy::deserialize_trusty_secure_req(&msg.0).map_err(|e| {
             error!("Received error when parsing message: {e:?}");
@@ -572,9 +636,10 @@ pub fn handle_port_connections(
     dev: kmr_ta::device::Implementation,
 ) -> Result<(), Error> {
     let km_ta = Rc::new(RefCell::new(keymint_ta(hw_info, rpc_info, imp, dev)));
-    let ns_service = KMService::new(Rc::clone(&km_ta));
-    let legacy_service = KMLegacyService::new(Rc::clone(&km_ta));
-    let sec_service = KMSecureService::new(km_ta);
+    let boot_info = Rc::new(BootInfoLoader::new(Rc::clone(&km_ta)));
+    let ns_service = KMService::new(Rc::clone(&km_ta), Rc::clone(&boot_info));
+    let legacy_service = KMLegacyService::new(Rc::clone(&km_ta), Rc::clone(&boot_info));
+    let sec_service = KMSecureService::new(km_ta, boot_info);
 
     let mut dispatcher = KMServiceDispatcher::<3>::new()
         .map_err(|e| km_err!(UnknownError, "could not create multi-service dispatcher: {:?}", e))?;

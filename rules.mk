@@ -47,6 +47,17 @@ else
     MODULE_LIBRARY_DEPS+= trusty/user/app/keymint/generic_access_policy
 endif
 
+# A device whose bootloader cannot reach KeyMint over IPC (it runs after
+# Trusty started, with no Trusty IPC driver) provides the root of trust
+# through a crate of its own instead, named keymint_boot_info_provider, with
+#   pub fn boot_info() -> Result<Option<BootInfo>, Error>
+# KeyMint then takes the root of trust only from it, and refuses the
+# bootloader commands that would set it from the normal world.
+ifdef TRUSTY_KM_BOOT_INFO_PROVIDER
+    MODULE_LIBRARY_DEPS += $(TRUSTY_KM_BOOT_INFO_PROVIDER)
+    MODULE_RUSTFLAGS += --cfg 'feature="boot_info_provider"'
+endif
+
 MODULE_RUSTFLAGS += \
 	--cfg 'feature="soft_attestation_fallback"' \
 	--cfg 'feature="auto_second_imei"' \
